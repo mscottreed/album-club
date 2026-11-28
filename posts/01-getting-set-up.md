@@ -261,6 +261,10 @@ row = spark.sql("SELECT current_user() AS user, current_catalog() AS catalog, cu
 print(f"Hello, Album Club! Running as {row.user} in catalog '{row.catalog}' at {row.ts}")
 ```
 
+`SparkSession.builder.getOrCreate()` gives you the Spark session the job is running in, or makes
+one if there isn't one yet. `spark.sql` runs a SQL query and returns a DataFrame, and `.first()`
+pulls back its one row, so `row.user` and the rest are just the column names from the query.
+
 And a job definition, `resources/hello.job.yml`. `databricks.yml` includes everything matching
 `resources/*.yml`, so new resources are picked up as soon as you add the file.
 

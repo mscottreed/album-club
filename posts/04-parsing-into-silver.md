@@ -51,6 +51,10 @@ them to the workspace with everything else, so there's one copy, and it's in git
 161 of the 163 meeting pages have exactly one ratings table, and the header is nearly always
 `Name | Album Rating | Favorite songs`. There are seven variants of that header in the export, so
 the parser picks the table whose header has a `Name` column and a column with "Rating" in it.
+That's BeautifulSoup again, like the page split in part 3. `ratings_table` in
+`src/album_club/meeting_page.py` loops over `soup.find_all("table")`, turns each one into rows of
+cell text with `find_all("tr")` and `find_all(["td", "th"])`, and returns the first table whose
+header row passes the check.
 
 The other two pages, W056 and W059, came through as a title and nothing else. They look fine in
 OneNote, but the export turned all of their content into images, and the text survives only in
@@ -70,7 +74,8 @@ Bill R
 ```
 
 When a meeting page has no ratings table, the parser looks for an image whose alt text starts
-with the table header and reads the cells in groups of the header's width.
+with the table header and reads the cells in groups of the header's width. That's a second loop,
+over `soup.find_all("img")`, reading each image's `img.get("alt")` and splitting it into lines.
 
 ## Shorthand
 
@@ -92,7 +97,10 @@ These are the forms that come up across 1,181 favorites cells:
 | `4, 3, 5, 1ii-v` | Track 1, movements ii to v |
 
 `src/album_club/shorthand.py` breaks a cell into tokens (discs, `...`, ranges, track numbers with
-or without an `x`, words and parentheses) and walks through them. Each cell becomes a list of
+or without an `x`, words and parentheses) and walks through them. The tokens come from one
+regular expression, `TOKEN`, with a named group for each kind of token, and
+`TOKEN.finditer(text)` hands them back one match at a time, so the loop checks which group
+matched and updates its state. Each cell becomes a list of
 ranked favorites, a "likes the rest" flag, and a list of tracks the person didn't like:
 
 ```python
@@ -183,6 +191,17 @@ struct, and the silver tables are materialized views built from it:
 | `silver_people` | person, from the seed |
 | `silver_review` | anything the parser flagged |
 
+The UDF is `F.udf(...)` wrapped around `parse_meeting_page`, with the struct's schema written out
+as a type string, `MEETING_PAGE`, so Spark knows the shape of what comes back. A
+`@dp.temporary_view` called `meeting_pages` reads bronze with `spark.read.table`, keeps only the
+newest export (an `agg(F.max(...))` on the file's modified time, joined back to bronze), and
+calls the UDF on each page. A second temporary view, `responses`, uses `F.explode` on each page's
+array of ratings-table rows to get one row per person per listen. Temporary views exist only
+inside the pipeline. They give the silver tables something to read from without publishing
+another table to the schema.
+
+Each silver table is a function with `@dp.materialized_view` on it.
+
 Bronze is a streaming table, which only adds rows for new files. A materialized view works
 differently. It's defined by a query, and each pipeline update leaves it holding that query's
 result over everything in its sources. Databricks refreshes some materialized views
@@ -203,7 +222,10 @@ each expectation in the update's details. `expect_or_drop` would leave the row o
 bad row stays in the table where I can see it.
 
 Each meeting date depends on the one before it, so `silver_meetings` runs the date
-function over every week at once with `applyInPandas`.
+function over every week at once with `applyInPandas`. That call takes a grouped DataFrame,
+hands each group to a Python function as a pandas DataFrame, and stitches the pandas DataFrames
+the function returns back into a Spark DataFrame with the schema you give it. With one group, the
+function sees every week together and can walk them in order.
 
 Three things broke on the way. The first was that `applyInPandas` call. I grouped by a literal to
 get a single group, and the pipeline failed with "Found the unresolved operator:
@@ -250,6 +272,15 @@ def _with_listen_id(df):
     listens = spark.read.table("silver_listens").select("week", "page_number", "listen", "listen_id")
     return df.join(listens, ["week", "page_number", "listen"])
 ```
+
+Passing a list of column names to `join` makes it an inner join on those columns, and each column
+shows up once in the result instead of twice. The `listen_id` itself comes from
+`silver_listens`. It stacks albums and playlists with `unionByName`, numbers the listens within
+each week with `F.row_number()` over a `Window.partitionBy("week")`, and builds IDs like
+`W003-2` with `F.format_string`.
+
+`silver_favorites` turns each person's ranked list into rows with `F.posexplode("ranked")`.
+That's `explode` plus each element's position in the array, and position plus one is the rank.
 
 ## The results
 

@@ -34,6 +34,12 @@ table = st.data_editor(
 )
 ```
 
+Streamlit runs `app.py` from top to bottom every time someone clicks or types something, and
+each `st.` call draws one piece of the page. The meeting picker is `st.radio`, the new-meeting
+fields are `st.number_input`, `st.date_input` and `st.text_input`, and everything that saves sits
+under `if st.button("Save", type="primary"):`, which is only true on the run right after the
+click.
+
 Picking a meeting that's already recorded fills the table with what's there, so the app
 doubles as a way to fix a rating.
 
@@ -75,13 +81,30 @@ def rating_rows():
     return rows.withColumn("n", F.row_number().over(newest)).where("n = 1").select("week", "r")
 ```
 
+`@dp.temporary_view` declares a view that only exists inside the pipeline, so silver can build on
+it without it showing up in the schema. `F.regexp_extract` pulls the week out of the file name,
+and `F.explode` over the parser UDF turns each file into one row per person. `_response_key()` is
+the person, or the name as written if it doesn't match anyone in the people seed.
+`Window.partitionBy` groups the rows by week, person and album, `orderBy(F.desc(...))` puts the
+newest file first in each group, and `F.row_number()` numbers them, so keeping `n = 1` keeps the
+newest row.
+
 It's per person, not per file, because of post 8. There, each member gets to fix their own
 rating, which will be a file with one row in it. That row should replace their rating and leave
-everyone else's alone.
+everyone else's alone. The `responses` view does the replacing. It drops a page's row wherever a
+file has one for the same person and album with a `left_anti` join, which keeps only the rows
+with no match on the other side, then adds the file rows with `unionByName`, which lines the
+columns up by name rather than position.
 
 A meeting that's newer than the export has no page at all, so the app saves the meeting too, as
-a small JSON file in `meetings/`. Silver turns it into something shaped like a parsed page and
-adds it to the real ones, and from there it goes through the same steps. The meeting date is the
+a small JSON file in `meetings/`. A new bronze table, `bronze_entered_meetings`, picks those up
+with Auto Loader the same way `bronze_pasted_ratings` picks up the `.tsv` files, with
+`cloudFiles.format` set to `text` and `wholetext` set to `true` so each file arrives as one row.
+Silver turns it into something shaped like a parsed page. `F.from_json` reads the text into
+columns using a schema string, and the rest of `_entered_meetings` fills in the columns a parsed
+page has, mostly with nulls and empty arrays. A `left_anti` join on week lets a real page win if
+there is one, and `unionByName` adds the app's meetings to the real ones, so from there they go
+through the same steps. The meeting date is the
 one I typed in, so it doesn't need the Sunday rule from part 4. The Spotify link picks the
 edition, the same way an `album_overrides` entry does in part 5, so there's no search. An
 override in git still wins if the link turns out to be wrong.
@@ -107,6 +130,10 @@ for name, rating, favorites in rows:
     if response["review_reasons"]:
         problems[name] = response["review_reasons"]
 ```
+
+That loop is `check_rows` in `src/album_club/app_entries.py`. `parse_rating` is the rating
+shorthand parser from part 4, and `parse_pasted_table` is the same function the pipeline's
+`parse_pasted_table_udf` wraps, so the app gets the same review reasons silver would.
 
 Anything that would land in `silver_review`, like a name that isn't in the people seed, shows up
 as a red error next to the name, and nothing is saved.
@@ -190,6 +217,36 @@ def save(path: str, text: str) -> None:
     WorkspaceClient().files.upload(f"{EXPORTS}/{path}", io.BytesIO(text.encode()), overwrite=False)
 ```
 
+`files.upload` writes straight to the volume path through the Files API, and `overwrite=False`
+makes it fail instead of replacing a file that's already there.
+
+Reading works differently. The app doesn't run Spark, so it queries `dim_album` and
+`silver_ratings` on the SQL warehouse from the `sql-warehouse` resource, using
+`databricks-sql-connector`:
+
+```python
+def query(statement: str, params: dict | None = None) -> list[dict]:
+    """Run a query on the SQL warehouse as the app's service principal."""
+    with (
+        sql.connect(
+            server_hostname=config.host,
+            http_path=f"/sql/1.0/warehouses/{os.environ['DATABRICKS_WAREHOUSE_ID']}",
+            credentials_provider=lambda: config.authenticate,
+        ) as connection,
+        connection.cursor() as cursor,
+    ):
+        cursor.execute(statement, params or {})
+        columns = [c[0] for c in cursor.description]
+        return [dict(zip(columns, row)) for row in cursor.fetchall()]
+```
+
+`sql.connect` opens a connection to the warehouse's HTTP path, and `credentials_provider` hands
+it the same `Config`, so it signs in as the service principal too. `cursor.execute` runs the
+statement with named parameters like `:week`, and `cursor.description` has the column names for
+turning each row into a dict. The meeting list comes from `recent_meetings()`, which has
+`@st.cache_data(ttl=60)` on it, so Streamlit reuses the result for a minute instead of querying
+the warehouse every time I click something.
+
 `databricks bundle deploy` uploads `src/` to the workspace and creates or updates the app, and
 `databricks bundle run ratings_app` takes a snapshot of that code, installs its packages and
 starts the app. Until the second command runs, the app keeps running the old snapshot.
@@ -255,7 +312,8 @@ if email.lower() != ADMIN.lower():
     st.stop()
 ```
 
-Anyone else gets that one line.
+`st.stop()` ends the run right there, so anyone else gets that one line and none of the page
+below it.
 
 ## Saving starts the refresh
 
@@ -268,7 +326,9 @@ WorkspaceClient().jobs.run_now(job_id=int(os.environ["ALBUM_CLUB_REFRESH_JOB_ID"
 st.success(f"Saved W{week:03d} and started album_club_refresh. It will be on the dashboard in about 10 minutes.")
 ```
 
-That's what the `refresh-job` resource with `CAN_MANAGE_RUN` is for. In prod the job runs one
+`jobs.run_now` starts a run of the job and returns without waiting for it to finish, so the
+success message shows up right away. That's what the `refresh-job` resource with
+`CAN_MANAGE_RUN` is for. In prod the job runs one
 at a time with queueing on, so if I save twice in a row the second run waits for the first, and
 it picks up both saves.
 

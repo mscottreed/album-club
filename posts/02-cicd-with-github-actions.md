@@ -157,7 +157,10 @@ def test_serverless_connection(spark):
 ```
 
 The `spark` fixture comes from the `tests/conftest.py` that `bundle init` generated in part 1. It
-uses Databricks Connect, and when no cluster is configured it falls back to serverless. Locally
+returns `DatabricksSession.builder.getOrCreate()`, which is Databricks Connect's version of a
+Spark session, and when no cluster is configured it falls back to serverless. So the
+`spark.sql` in the test runs the query on Databricks, and `.first()` brings the one row back to
+the machine running pytest. Locally
 it uses my `personal-free` profile, and in CI it uses the service principal.
 
 One more fix came out of this: the generated `conftest.py` didn't pass ruff's import-order check,

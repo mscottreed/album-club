@@ -176,9 +176,12 @@ def split_mht(content: bytes) -> list[dict]:
     return pages
 ```
 
-Python's standard `email` module unpacks the MIME archive, and BeautifulSoup finds the page
-`<div>`s. The style check skips the "Created with OneNote." footer, which is also a top-level
-`<div>`.
+Python's standard `email` module unpacks the MIME archive. `email.message_from_bytes` parses the
+whole file, and `message.walk()` goes through its parts until it finds the one whose
+`get_content_type()` is `text/html`. That skips the 623 images. BeautifulSoup then finds the page
+`<div>`s. `soup.body.find_all("div", recursive=False)` only returns the `<div>`s sitting directly
+inside `<body>`, not the ones nested inside the pages. The style check skips the "Created
+with OneNote." footer, which is also a top-level `<div>`.
 
 The tests in `tests/test_onenote_export.py` build a small fake `.mht` in code, so no real names
 or ratings end up in the repo. One test came from the real export: OneNote wraps long lines in
@@ -230,20 +233,32 @@ def bronze_onenote_pages():
     )
 ```
 
-`PAGES` is the schema of what `split_mht` returns, an array of structs. The `noqa` comments are
+The `@dp.table` decorator is what turns the function into a pipeline table. The pipeline calls
+it, and whatever DataFrame comes back is stored in a table named after the function,
+`bronze_onenote_pages`.
+
+`F.udf(split_mht, PAGES)` wraps the plain Python `split_mht` so Spark can call it on each row.
+`PAGES` tells Spark the shape of what comes back, an array of structs. The `noqa` comments are
 there because the pipeline provides `spark` as a global, which ruff can't see.
 
 `cloudFiles` is Auto Loader. It watches the volume and reads each new file exactly once,
-remembering in a checkpoint which files it has already processed. The `binaryFile` format hands
-each `.mht` over as one row with the whole file in `content`. The UDF splits it into pages, and
-`explode` turns that one row into one row per page.
+remembering in a checkpoint which files it has already processed. `pathGlobFilter` limits it to
+`.mht` files, and the `binaryFile` format hands each one over as one row with the whole file in
+`content` and its timestamp in `modificationTime`. The UDF splits it into pages, and
+`F.explode` turns that one row into one row per page.
+
+The rest of the `select` is bookkeeping. `_metadata.file_path` is a hidden column Spark adds to
+anything read from files, so each page records which export it came from. `"page.*"` flattens
+the page struct into its own columns (`page_number`, `title`, `created`, `html`), and
+`F.current_timestamp()` stamps each row with when it was loaded.
 
 Because the function returns a stream, `bronze_onenote_pages` is a streaming table. Each
 pipeline update adds rows for the files Auto Loader hasn't seen and leaves the rows already
 there alone, which is what you want from a layer that holds things as they arrived.
 
-The volume path comes from the pipeline's `configuration` in the bundle, so the same code reads
-from the dev volume in dev and the prod volume in prod.
+The volume path comes from the pipeline's `configuration` in the bundle, and
+`spark.conf.get("album_club.onenote_exports_path")` reads it back inside the function. So the
+same code reads from the dev volume in dev and the prod volume in prod.
 
 The import of `album_club` works because `root_path: ../src` puts `src/` on the pipeline's
 Python path, including on the workers that run the UDF.

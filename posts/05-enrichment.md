@@ -32,9 +32,13 @@ but it asks for one request per second and a User-Agent that says who you are:
 USER_AGENT = "album-club/0.1 ( https://github.com/mscottreed/album-club )"
 ```
 
-Both clients are in `src/album_club/apis.py`, using only the standard library. They retry on 429
-and 5xx responses and on dropped connections, and MusicBrainz requests are spaced 1.1 seconds
-apart.
+Both clients are in `src/album_club/apis.py`, using only the standard library. Each request is a
+`urllib.request.Request` with those headers, sent with `urllib.request.urlopen`. On a 429 or 5xx
+response, or a dropped connection, the client waits with `time.sleep` and tries again, for as long
+as the `Retry-After` header asks or with a doubling wait when there isn't one. MusicBrainz requests
+are spaced 1.1 seconds apart the same way. For Spotify, the client first posts
+`grant_type=client_credentials` to Spotify's token endpoint, sends the token it gets back as a
+`Bearer` header, and gets a new one when a request comes back 401.
 
 ## The secret scope
 
@@ -56,6 +60,9 @@ value by scope and key:
 ```python
 dbutils.secrets.get(args.secret_scope, "spotify-client-secret")
 ```
+
+That line is from `fetch_enrichment.py`, which is a plain Python file and not a notebook, so
+`dbutils` isn't already defined. It comes from `from databricks.sdk.runtime import dbutils`.
 
 If a secret's value ever shows up in a notebook's or a job's output, Databricks prints
 `[REDACTED]` instead.
@@ -120,6 +127,21 @@ anything it hasn't asked before, and writes the raw responses as JSON lines to a
 `api_responses` volume. The second update loads those files into `bronze_api_responses`, one row
 per request, and does the matching from there.
 
+Inside the job, `SparkSession.builder.getOrCreate()` gets the serverless Spark session, and
+`spark.table()` reads `silver_listens`, with `.where("listen = 'album'")` to skip the playlists.
+`.collect()` brings the rows back to the job as Python `Row` objects, and `.asDict()` turns each
+one into the plain dict the matching code takes. The volume shows up as an ordinary path under
+`/Volumes`, so reading the earlier responses and writing new ones is just `pathlib` and `open()`.
+The job loads every saved `.jsonl` file into a dict keyed by source and request, and only calls an
+API when the key isn't there. It keeps 200 and 404 responses, since anything else might work next
+time, and writes a new file whenever 100 new responses pile up, plus one at the end.
+
+On the pipeline side, `bronze_api_responses` is the same Auto Loader stream as part 3's bronze
+table, with `cloudFiles.format` set to `json` instead of `binaryFile`. Spark's JSON reader takes
+one record per line by default, which is what JSON lines is, and `.schema()` names the five columns
+(`source`, `request`, `status`, `body`, `fetched_at`) up front instead of leaving Auto Loader to
+infer them.
+
 Both sides run the same function. `crawl()` takes a listen and a `get(source, request)` function
 and makes every request that listen needs:
 
@@ -133,8 +155,15 @@ up in bronze. Because the code is the same, the pipeline asks for exactly what t
 and the matching never touches the network. It also means I can rerun the matching locally
 against a downloaded copy of the volume, which is how I checked every rule change below.
 
-The matching runs as one `applyInPandas` group, since it needs every cached response at hand. It
-failed on the workers at first with `No module named 'dbruntime'`. The function referenced
+The matching happens in `album_matches`, a view declared with `@dp.temporary_view`, so it's only
+visible inside the pipeline and never shows up as a table in the schema. It needs every cached
+response at hand, so it runs as one `applyInPandas` group, using a constant `everything` column
+the way `silver_meetings` did in part 4. To get everything into that one group, the view stacks the listens and
+the responses into a single DataFrame of `kind`, `key` and `value` rows with `unionByName`, using
+`F.to_json(F.struct(...))` to turn each listen into a JSON string. The pandas function returns one
+JSON string per listen, and `F.from_json` with the `MATCH` schema turns it back into columns.
+
+The matching failed on the workers at first with `No module named 'dbruntime'`. The function referenced
 `apis.spotify_search` and the like through the module object, so cloudpickle pickled the module
 itself, and a module loaded from workspace files carries Databricks' import hook, which the
 workers can't load. Importing the names fixed it:
@@ -161,7 +190,10 @@ then tries again without the artist in case it's misspelled on the page.
 
 A search result counts as the album when its artist and title are at least 85% similar to the
 page's, after ignoring case, punctuation, a leading "The", "&" vs "and", and edition suffixes like
-"(Remastered)". Three more rules came from results that were wrong:
+"(Remastered)". The percentage is the `ratio()` of the standard library's
+`difflib.SequenceMatcher`, taken after a `normalize()` function lowercases both names, strips
+accents with `unicodedata.normalize` and drops the punctuation. Three more rules came from results
+that were wrong:
 
 - A name found whole inside the other counts. "James Brown" matches "James Brown & The Famous
   Flames". An album title needs at least two words for this, so "Live" doesn't match "Live at
@@ -214,7 +246,11 @@ country's pressings and every later CD and remaster. Picking the original from t
 tries. The earliest official release is often an odd one. For *Rubber Soul* it was a 12-track
 Canadian LP dated "1965", which sorts before the UK's "1965-12-03". The rule now is the earliest
 release with the track count most of the group's releases share, with a year-only date sorting
-after full dates in that year. Most *Rubber Soul* releases have the UK's 14 tracks.
+after full dates in that year. Most *Rubber Soul* releases have the UK's 14 tracks. In
+`pick_original_release`, a `Counter` of the releases' track counts finds the usual count with
+`most_common(1)`, and `min()` picks the earliest release with that count. A year-only date gets
+padded with `ljust(10, "~")`, and since `~` sorts after every digit, "1965" lands after
+"1965-12-03".
 
 Neither rule is right every time. Plain "earliest" picks the US soundtrack version of *A Hard
 Day's Night*, which is missing five of the UK album's songs. The track-count rule goes wrong on
@@ -242,8 +278,19 @@ from the album's Spotify edition or from the playlist. `silver_track_picks` has 
 track a person mentioned, whether they ranked it or didn't like it. When someone likes the rest,
 it also gets a row for every track they didn't mention.
 
+Both are `@dp.materialized_view`s. `silver_tracks` uses `F.explode` on each matched edition's
+`tracks` array to get one row per track, and `unionByName` adds the playlists, whose tracks come
+from a seed (more on that below) turned into a DataFrame with `spark.createDataFrame`. For "likes
+the rest", `silver_track_picks` joins each of those ratings to every track on the listen, then
+removes the tracks the person already ranked or excluded with a `left_anti` join, which keeps only
+the rows that have no match on the other side.
+
 A track number without a disc counts through the whole edition, and with a disc (`Disc 2: 3`) it
-counts within that disc. An expectation checks that every number exists on the chosen edition.
+counts within that disc. That's a single left join with `F.when(...).otherwise(...)` in its
+condition: with no disc, the number is compared to the track's position on the whole edition, and
+with one, to the disc and the track number on it. An expectation,
+`@dp.expect("track_on_edition", "position IS NOT NULL")`, checks that every number exists on the
+chosen edition, since a number the join can't find leaves `position` empty.
 Three cells had a favorite of `0`, which means no favorites, so `0` now parses as none.
 
 Spotify won't return a playlist's tracks to an app that doesn't own the playlist, so the APIs

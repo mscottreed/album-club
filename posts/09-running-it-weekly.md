@@ -38,6 +38,11 @@ store. In prod the jobs run as the CI service principal (the bundle's `run_as` f
 the prod target gives that service principal `CAN_MANAGE` on everything it deploys, the app
 included. In dev they run as me, and I own my dev app.
 
+The script itself is a few calls on `apps`. `apps.get` returns the app, and its `compute_status.state` says
+whether it's `ACTIVE`, `STOPPED` or on its way between the two. `start_and_wait` and
+`stop_and_wait` start or stop it and don't return until it gets there, so the job's run doesn't
+finish while the app is still coming up.
+
 The two jobs live in their own file, `resources/album_club_app_power.yml`. They're the same job
 twice with a different schedule and argument:
 
@@ -57,7 +62,8 @@ album_club_app_start:
 
 The stop job is the same at `0 0 20 ? * SUN`, 8 PM. Quartz cron has a seconds field first, so
 `0 0 8 ? * SUN` is 8:00:00 AM on Sundays, and the `?` says "no particular day of the month", since
-the day of the week is set. The app name comes from `${resources.apps.ratings_app.name}`, so the
+the day of the week is set. The task's `parameters` become the script's command-line arguments,
+which is what `argparse` reads. The app name comes from `${resources.apps.ratings_app.name}`, so the
 dev jobs start the dev app and the prod jobs start the prod one.
 
 Members can still change their own ratings from part 8, but only while the app is up, which is

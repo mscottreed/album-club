@@ -43,7 +43,8 @@ Linda
 
 The real files have our full names, so they live where the export does, in the `onenote_exports`
 volume (as `ratings_tables/W153.tsv`) and my gitignored `data/` folder, and never in git. A new
-bronze table loads them with Auto Loader. It's the same table that's on the page, so the parser
+bronze table loads them with Auto Loader. This time `cloudFiles.format` is `text` with the
+`wholetext` option on, so each file comes in as one row instead of one row per line. It's the same table that's on the page, so the parser
 reads it with the same rules, and a pasted table replaces the page's table for that week:
 
 ```python
@@ -53,6 +54,11 @@ def parse_pasted_table(week: int, text: str, people: list[dict], favorites_overr
     rows = [[cell.strip() for cell in line.split("\t")] for line in text.splitlines() if line.strip()]
     return _responses(week, rows, people, favorites_overrides)
 ```
+
+In silver, `F.regexp_extract` pulls the week number out of the file name, and `F.row_number()`
+over a `Window.partitionBy("week")` ordered newest first keeps only the latest file for each week.
+That gets left-joined onto the meeting pages by week, and `F.when(...).otherwise(...)` swaps in
+the pasted table's responses wherever there is one.
 
 The first run with this failed. I'd wrapped the UDF in `F.when(...)` so it would only run for
 weeks with a pasted table, but Spark called it on every row anyway, and every other week handed
@@ -97,9 +103,16 @@ LEFT SEMI JOIN dim_album a USING (listen_id)
 WHERE r.rating IS NOT NULL;
 ```
 
+`CREATE MATERIALIZED VIEW` is the SQL way to declare a pipeline table. The pipeline stores the
+results and refreshes them on every update, so the dashboard reads them without recomputing
+anything. `LEFT SEMI JOIN` keeps the ratings whose `listen_id` is in `dim_album` without adding
+any of its columns. `dim_album` only has albums, so that join is what leaves the playlists out.
+
 Albums show up the way we wrote them on the pages, like "Led Zeppelin - II" and "Weezer (Blue
-Album)", with MusicBrainz's names kept in their own columns. Track titles lose Spotify's remaster
-notes, so "Dreams - 2004 Remaster" is just "Dreams".
+Album)", with MusicBrainz's names kept in their own columns. The label is just
+`concat_ws(' - ', artist, album)`, and the decade is `floor(year / 10) * 10`. Track titles lose
+Spotify's remaster notes through two nested `regexp_replace` calls, so "Dreams - 2004 Remaster"
+is just "Dreams".
 
 ## Doing the math ahead of time
 
@@ -115,7 +128,7 @@ instead, so every query in the dashboard is a plain select. That's five more tab
 The Club view needs the same numbers for all of us together. Instead of a second set of tables,
 each one gets an extra row where the person is `Club`. For averages, `GROUPING SETS` does both in
 one query. `(person)` gives a row per person, and `()` gives one row for everyone, with `person`
-coming out null:
+coming out null. `coalesce(person, 'Club')` turns that null into Club:
 
 ```sql
 CREATE MATERIALIZED VIEW agg_person_ratings
@@ -129,7 +142,10 @@ GROUP BY GROUPING SETS ((person), ());
 ```
 
 That makes the club's average an average of every rating, so an album seven of us rated counts
-more than one a guest rated alone. For the club's rankings, albums are ranked by their average:
+more than one a guest rated alone. For the club's rankings, albums are ranked by their average.
+`UNION ALL` stacks a Club row for each album under everyone's own ratings, and the window
+function `rank() OVER (PARTITION BY person ORDER BY rating DESC)` numbers each person's albums
+separately, highest rating first:
 
 ```sql
 CREATE MATERIALIZED VIEW agg_album_rankings
@@ -148,6 +164,11 @@ her second place. `rank()` gives tied albums the same rank, so a top 10 includes
 at the cutoff, which makes Bill R's top 10 eighteen albums long. I could have broken the ties by
 club average, but then one of Bill's 8.0s would outrank another 8.0 just because the rest of us
 liked it more.
+
+The unrated albums come from the other direction. `agg_unrated_albums` starts with a
+`CROSS JOIN` that pairs every member with every album, then a `LEFT ANTI JOIN` against
+`fact_ratings` throws out each pair that has a rating. What's left is the albums each of us
+hasn't rated.
 
 ## The dashboard as a bundle resource
 

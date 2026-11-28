@@ -23,7 +23,8 @@ email,person
 someone@example.com,Bill L
 ```
 
-The app reads it with the Files API, the same way it saves files. The parser keeps a line only
+The app reads it with the Files API, the same way it saves files, using
+`WorkspaceClient().files.download` where the saves use `files.upload`. The parser keeps a line only
 if the name on it is in the people seed, so a typo in the file can't let someone write a rating
 for a name the pipeline doesn't know:
 
@@ -38,9 +39,13 @@ def members_by_email(text: str, people: list[dict]) -> dict[str, str]:
 ```
 
 My first `members.csv` in prod had no header line, and the first version of this read it with
-`csv.DictReader`, which would have treated a member's line as the header. Now the header is
-optional, and since it isn't a known name either, it gets dropped with the rest of the lines
-that don't match.
+`csv.DictReader`, which would have treated a member's line as the header. `csv.reader` hands back
+every line as a plain list, so now the header is optional, and since it isn't a known name either,
+it gets dropped with the rest of the lines that don't match.
+
+Streamlit reruns the whole script every time someone clicks something, so `members()` has
+`@st.cache_data(ttl=60)` on it. The file gets downloaded at most once a minute instead of on
+every click.
 
 Then the app picks a page based on who you are:
 
@@ -60,7 +65,8 @@ else:
     st.info("The app doesn't know who you are yet. Ask the host to add your email.")
 ```
 
-I'm a member and the host, so I get both pages as tabs. A member gets "My ratings": a meeting,
+I'm a member and the host, so I get both pages as tabs. `st.tabs` returns one container per tab,
+and each page draws into its own inside a `with` block. A member gets "My ratings": a meeting,
 a Rating box and a Favorite songs box, filled in with what's recorded.
 
 The app still runs as its service principal, with the grants from part 7. A member can change their
@@ -88,6 +94,9 @@ with st.form(f"my_form_{week}"):
     submitted = st.form_submit_button("Save", type="primary")
 ```
 
+`st.form_submit_button` returns `True` on the run right after the form is submitted, and that's
+when the app works out what changed and saves it.
+
 ## A save is a change record
 
 In part 7 a save wrote the whole ratings table for the week as a tab-separated file, and the newest
@@ -112,7 +121,8 @@ in a `rating_changes/` folder in the volume:
 
 That's me changing Muse's *Absolution* from 8.4 to 8.45 in dev. `saved_by` is a name from the
 seed, never an email. The file name has the same time in it,
-`rating_changes/W155-20261121T215831997289.json`, and the app never overwrites a file.
+`rating_changes/W155-20261121T215831997289.json`, and the app never overwrites a file, because it
+calls `files.upload` with `overwrite=False`.
 
 The "My ratings" page and the host's grid both write change records now. The grid only writes the
 rows that differ from what's recorded, so if I fix one person's favorites, the record has one change
@@ -169,6 +179,14 @@ F.concat(
 ).alias("text")
 ```
 
+Auto Loader was already reading every `*.json` file in the volume for the meetings the app saves
+in part 7, so the change files land in the same bronze table. It's called `bronze_app_saves` now,
+and silver tells meetings and changes apart by folder. For a change,
+`F.from_json` parses the file's text with a schema for the change record, and `F.explode` on
+`changes` gives one row per person in it. Then `F.concat` and `F.concat_ws` above build the
+tab-separated text, and `unionByName` stacks those rows onto the pasted tables before the parser
+runs.
+
 Those rows go into the same view as the pasted tables, `file_rows`, and the newest row for each
 week, person and album still wins. Part 7 judged "newest" by when the file was written, but copying
 a file from dev to prod writes it again, so a copied change would look newer than anything saved in
@@ -184,10 +202,16 @@ def _saved_at():
     )
 ```
 
+`F.regexp_extract` pulls the time out of the file name, `F.to_timestamp` reads it as UTC (that's
+what the added `Z` is for), and `F.when(...).otherwise(...)` falls back to the modified time when
+the name doesn't have one. The newest row still comes from the same `Window` and `F.row_number()`
+as part 7, ordered by `saved_at` now instead of the file's modified time.
+
 A copied change keeps its place in line, and copying it a second time doesn't change anything.
 
 Every change also goes into a new table, `silver_rating_changes`, with the week, who saved it, when,
-and the rating and favorites before and after.
+and the rating and favorites before and after. It's a `@dp.materialized_view` over the same rows,
+keeping only the ones from the `rating_changes/` folder.
 
 The `from` values are there for one more check. If a change's `from` doesn't match the row it
 replaced, silver still applies the change, because it's newer, and adds a line to
@@ -200,9 +224,15 @@ change saved 2026-11-21 21:58:31.997289 by Scott R expected '8.4' / '2, 8, 3, 5,
 
 The dev change still wins, since it was saved later, and I get told to look at it.
 
+To find what a change replaced, silver uses `F.lag` over a window for the same week, person and
+album, ordered by `saved_at`, which gives the saved row just before it. When there's nothing saved
+before it, a left join brings in the row from the OneNote page instead, and `F.format_string`
+writes the review line.
+
 The app needs the same ordering. A member who saves twice before the refresh finishes should see
-their second change starting from their first one, so the app reads the saved change records for the
-week and applies them on top of what's in silver, in `saved_at` order:
+their second change starting from their first one. So the app lists the `rating_changes/` folder
+with `files.list_directory_contents`, downloads the records for the week, and applies them on top
+of what's in silver, in `saved_at` order:
 
 ```python
 def apply_changes(current, change_files):
@@ -288,6 +318,11 @@ Now every query is a plain string with parameters:
 query("SELECT person, rating_raw, favorites_raw FROM silver_ratings WHERE week = :week", {"week": week})
 ```
 
+The app's `query` helper passes the SQL and the dictionary to `cursor.execute`, and the connector
+sends `:week` to the warehouse as a named parameter, so the value never becomes part of the SQL
+text. Then `cursor.fetchall()` gets the rows, and the column names from `cursor.description`
+turn each one into a dict.
+
 ## The dashboard kept its old numbers
 
 After my first changes in prod, the refresh finished and every table had the new ratings, but the
@@ -360,9 +395,13 @@ if any(r.state.life_cycle_state == RunLifeCycleState.QUEUED for r in runs):
 jobs.run_now(job_id=job_id)
 ```
 
+`jobs.list_runs` with `active_only=True` returns only the job's runs that haven't finished. If one
+of them is `QUEUED`, it hasn't read the volume yet and will pick up the save. Otherwise
+`jobs.run_now` starts a run, the same as in part 7.
+
 A run that's already going might have read the volume before the save, so that case still starts
-a new one, and it waits its turn. The same `try` catches a refresh that can't start, like the
-permission error, and tells the member their rating is saved but will show up after the next
+a new one, and it waits its turn. The same `try` catches a `DatabricksError` from either call, like
+the permission error, writes it to the app's logs, and tells the member their rating is saved but will show up after the next
 refresh, instead of showing them a traceback.
 
 ## Next: running things on a schedule
