@@ -45,7 +45,7 @@ twice with a different schedule and argument:
 album_club_app_start:
   name: album_club_app_start
   schedule:
-    quartz_cron_expression: "0 0 9 ? * SUN"
+    quartz_cron_expression: "0 0 8 ? * SUN"
     timezone_id: America/Los_Angeles
   tasks:
     - task_key: start_app
@@ -55,13 +55,13 @@ album_club_app_start:
       environment_key: serverless
 ```
 
-The stop job is the same at `0 0 21 ? * SUN`, 9 PM. Quartz cron has a seconds field first, so
-`0 0 9 ? * SUN` is 9:00:00 AM on Sundays, and the `?` says "no particular day of the month", since
+The stop job is the same at `0 0 20 ? * SUN`, 8 PM. Quartz cron has a seconds field first, so
+`0 0 8 ? * SUN` is 8:00:00 AM on Sundays, and the `?` says "no particular day of the month", since
 the day of the week is set. The app name comes from `${resources.apps.ratings_app.name}`, so the
 dev jobs start the dev app and the prod jobs start the prod one.
 
 Members can still change their own ratings from part 8, but only while the app is up, which is
-now Sundays from 9 to 9.
+now Sundays from 8 to 8.
 
 ## What starting an app brings back
 
@@ -106,7 +106,7 @@ album_club_refresh:
 ```
 
 I put it on Monday morning instead of right after the app stops on Sunday night. If Sunday is
-the day the compute limit runs out, a run at 9:30 that night would fail too, and Monday is a new
+the day the compute limit runs out, a run at 8:30 that night would fail too, and Monday is a new
 day either way. The refresh reads every change record in the volume, so it doesn't matter how many
 saves missed their refresh or when they happened.
 
@@ -134,7 +134,7 @@ and was running by the time I checked again. The stop job took about a minute, a
 back to `STOPPED`.
 
 <!-- TODO: prod, after the first Sunday (2026-11-29): did album_club_app_start bring the prod app
-up at 9, did the stop job stop it at 9 PM, and did the Monday refresh run? -->
+up at 8, did the stop job stop it at 8 PM, and did the Monday refresh run? -->
 
 ## What's left
 
